@@ -148,7 +148,8 @@ class SalesVisualizerV2:
                            event_end_date: str,
                            date_col: str = 'date',
                            sales_col: str = 'actual_sales',
-                           smooth: bool = True,
+                           smooth: bool = False,
+                           min_points_for_smooth: int = 10,
                            show_annotations: bool = True,
                            save_path: Optional[str] = None) -> plt.Figure:
         """
@@ -185,8 +186,10 @@ class SalesVisualizerV2:
         
         dates_num = mdates.date2num(dates)
         
-        if smooth and len(dates) >= 4:
-            n_smooth = max(200, len(dates) * 5)
+        n_points = len(dates)
+        
+        if smooth and n_points >= min_points_for_smooth:
+            n_smooth = max(200, n_points * 5)
             dates_smooth_actual, actual_smooth = self._smooth_line(dates_num, actual_sales, n_smooth)
             dates_smooth_pred, pred_smooth = self._smooth_line(dates_num, predicted_sales, n_smooth)
             
@@ -200,15 +203,20 @@ class SalesVisualizerV2:
                                       linewidth=3, linestyle='--', solid_capstyle='round',
                                       label='预测正常销售额', zorder=4, alpha=0.9)
         else:
+            if smooth and n_points < min_points_for_smooth:
+                warnings.warn(f"数据点较少 ({n_points} 个)，跳过平滑插值以避免鬼畜波浪线")
+            
             line_actual, = ax.plot(dates, actual_sales,
                                    color=self.colors.ACTUAL,
                                    linewidth=3.5, solid_capstyle='round',
-                                   label='实际销售额', zorder=4)
+                                   label='实际销售额', zorder=4,
+                                   marker='o', markersize=4, alpha=0.8)
             
             line_predicted, = ax.plot(dates, predicted_sales,
                                       color=self.colors.PREDICTED,
                                       linewidth=3, linestyle='--', solid_capstyle='round',
-                                      label='预测正常销售额', zorder=4)
+                                      label='预测正常销售额', zorder=4,
+                                      marker='s', markersize=3, alpha=0.7)
         
         event_dates = dates[event_mask]
         event_actual = actual_sales[event_mask]
@@ -395,9 +403,14 @@ def visualize_analysis_v2(df: pd.DataFrame,
                           event_start_date: str,
                           event_end_date: str,
                           save_dir: Optional[str] = None,
-                          smooth: bool = True) -> Dict[str, plt.Figure]:
+                          smooth: bool = False,
+                          min_points_for_smooth: int = 10) -> Dict[str, plt.Figure]:
     """
     便捷函数：执行可视化
+    
+    参数:
+        smooth: 是否启用平滑插值（默认False，数据点少时可能产生鬼畜波浪线）
+        min_points_for_smooth: 启用平滑插值的最少数据点（默认10个）
     """
     import os
     
@@ -413,6 +426,7 @@ def visualize_analysis_v2(df: pd.DataFrame,
         df, analysis_result,
         event_start_date, event_end_date,
         smooth=smooth,
+        min_points_for_smooth=min_points_for_smooth,
         save_path=trend_path
     )
     figures['trend'] = fig_trend
