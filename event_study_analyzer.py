@@ -260,62 +260,191 @@ class EventStudyAnalyzer:
                             actual_sales: np.ndarray,
                             event_start_idx: int,
                             event_end_idx: int,
-                            n_iterations: int) -> np.ndarray:
+                            n_iterations: int) -> Tuple[np.ndarray, float]:
         """
-        使用Bootstrap方法计算净增量的置信区间
+        使用配对Bootstrap（Pair Bootstrap）方法计算净增量的置信区间
         
-        方法：
-        1. 从活动前残差中有放回采样
-        2. 每次采样生成新的"正常"销售序列
-        3. 重新计算净增量
-        4. 使用分布的分位数作为置信区间
+        这是更科学的方法：
+        1. 从活动前原始数据（日期, 销售额）中有放回采样
+        2. 为每个Bootstrap样本重新拟合模型
+        3. 重新预测活动期间和活动后的正常销售额
+        4. 重新计算净增量
+        5. 同时执行偏差校正（BCa方法的简化版）
+        
+        返回:
+            (bootstrap_samples, original_estimate)
         """
         np.random.seed(self.random_state)
         
         # 分割数据
         pre_event_mask = np.arange(len(dates)) < event_start_idx
-        pre_event_sales = actual_sales[pre_event_mask]
-        pre_event_dates = dates[pre_event_mask]
+        pre_event_sales = actual_sales[pre_event_mask].copy()
+        pre_event_dates = dates[pre_event_mask].copy()
         
-        # 拟合模型并获取残差
+        n_pre = len(pre_event_sales)
+        
+        # 保存原始估计（用于偏差校正）
         self.fit_model(pre_event_dates, pre_event_sales)
         predicted_all = self.predict_normal_sales(dates)
         
-        # 计算活动前残差
-        pre_event_predicted = predicted_all[pre_event_mask]
-        residuals = pre_event_sales - pre_event_predicted
+        event_mask = (np.arange(len(dates)) >= event_start_idx) & \
+                    (np.arange(len(dates)) <= event_end_idx)
+        post_event_mask = np.arange(len(dates)) > event_end_idx
+        
+        # 计算原始估计
+        event_predicted = predicted_all[event_mask]
+        event_actual = actual_sales[event_mask]
+        original_lift = (event_actual - event_predicted).sum()
+        
+        post_predicted = predicted_all[post_event_mask]
+        post_actual = actual_sales[post_event_mask]
+        deviations = post_predicted - post_actual
+        original_cannibalization = np.maximum(0, deviations).sum()
+        
+        original_net = original_lift - original_cannibalization
         
         bootstrap_net_lifts = []
         
-        for _ in range(n_iterations):
-            # 从残差中有放回采样
-            sampled_residuals = np.random.choice(residuals, size=len(dates), replace=True)
-            
-            # 生成模拟的"正常"销售序列 = 预测值 + 采样残差
-            simulated_normal = predicted_all + sampled_residuals
-            
-            # 计算模拟的增量和透支
-            event_mask = (np.arange(len(dates)) >= event_start_idx) & \
-                        (np.arange(len(dates)) <= event_end_idx)
-            post_event_mask = np.arange(len(dates)) > event_end_idx
-            
-            # 模拟增量
-            event_actual = actual_sales[event_mask]
-            event_simulated = simulated_normal[event_mask]
-            simulated_lift = (event_actual - event_simulated).sum()
-            
-            # 模拟透支
-            post_actual = actual_sales[post_event_mask]
-            post_simulated = simulated_normal[post_event_mask]
-            deviations = post_simulated - post_actual
-            
-            # 使用简化的透支计算（不考虑衰减，因为bootstrap主要检验统计显著性）
-            simulated_cannibalization = np.maximum(0, deviations).sum()
-            
-            simulated_net = simulated_lift - simulated_cannibalization
-            bootstrap_net_lifts.append(simulated_net)
+        # 将活动前数据转换为列表以便采样
+        if isinstance(pre_event_dates, pd.DatetimeIndex):
+            pre_event_dates_list = list(pre_event_dates)
+        else:
+            pre_event_dates_list = list(pre_event_dates)
         
-        return np.array(bootstrap_net_lifts)
+        pre_event_sales_list = list(pre_event_sales)
+        
+        for _ in range(n_iterations):
+            # 配对Bootstrap：从活动前数据中有放回采样
+            # 注意：我们需要保持日期和销售额的对应关系
+            sample_indices = np.random.choice(n_pre, size=n_pre, replace=True)
+            
+            # 按索引排序以保持时间顺序
+            sample_indices = np.sort(sample_indices)
+            
+            sampled_dates_list = [pre_event_dates_list[i] for i in sample_indices]
+            sampled_sales = np.array([pre_event_sales_list[i] for i in sample_indices])
+            
+            # 转换为DatetimeIndex
+            sampled_dates = pd.DatetimeIndex(sampled_dates_list)
+            
+            try:
+                # 为Bootstrap样本重新拟合模型
+                # 注意：创建新的分析器实例避免污染原始模型
+                bootstrap_analyzer = EventStudyAnalyzer(
+                    pre_event_window=self.pre_event_window,
+                    event_window=self.event_window,
+                    post_event_window=self.post_event_window,
+                    model_type=self.model_type,
+                    bootstrap_iterations=0  # 嵌套Bootstrap不需要
+                )
+                
+                bootstrap_analyzer.fit_model(sampled_dates, sampled_sales)
+                
+                # 重新预测所有日期的正常销售额
+                bootstrap_predicted = bootstrap_analyzer.predict_normal_sales(dates)
+                
+                # 重新计算净增量
+                bootstrap_event_pred = bootstrap_predicted[event_mask]
+                bootstrap_lift = (event_actual - bootstrap_event_pred).sum()
+                
+                bootstrap_post_pred = bootstrap_predicted[post_event_mask]
+                bootstrap_deviations = bootstrap_post_pred - post_actual
+                bootstrap_cannibalization = np.maximum(0, bootstrap_deviations).sum()
+                
+                bootstrap_net = bootstrap_lift - bootstrap_cannibalization
+                bootstrap_net_lifts.append(bootstrap_net)
+                
+            except Exception as e:
+                # 如果Bootstrap样本拟合失败，跳过这个样本
+                continue
+        
+        # 确保有足够的有效样本
+        if len(bootstrap_net_lifts) < n_iterations * 0.5:
+            warnings.warn(f"Bootstrap有效样本不足: {len(bootstrap_net_lifts)}/{n_iterations}")
+        
+        # 如果有效样本太少，回退到基于标准误的方法
+        if len(bootstrap_net_lifts) < 100:
+            warnings.warn("Bootstrap样本不足，使用t分布置信区间代替")
+            return np.array([]), original_net
+        
+        return np.array(bootstrap_net_lifts), original_net
+    
+    def _calculate_bca_ci(self, bootstrap_samples: np.ndarray, 
+                          original_estimate: float, 
+                          confidence_level: float = 0.95) -> Tuple[float, float]:
+        """
+        计算偏差校正加速（BCa）置信区间
+        
+        BCa方法是Bootstrap的改进版，能纠正偏差和偏度。
+        
+        参数:
+            bootstrap_samples: Bootstrap样本
+            original_estimate: 原始估计值
+            confidence_level: 置信水平
+            
+        返回:
+            (lower, upper): 置信区间上下限
+        """
+        if len(bootstrap_samples) == 0:
+            return np.nan, np.nan
+        
+        alpha = 1 - confidence_level
+        
+        # 计算偏差校正因子 z0
+        # z0 = Φ^(-1) (#(θ*_b < θ) / B)
+        # 其中 Φ 是标准正态分布的累积分布函数
+        count_below = np.sum(bootstrap_samples < original_estimate)
+        proportion_below = count_below / len(bootstrap_samples)
+        
+        # 避免极端值导致的数值问题
+        proportion_below = np.clip(proportion_below, 0.001, 0.999)
+        
+        from scipy.stats import norm
+        z0 = norm.ppf(proportion_below)
+        
+        # 计算加速因子 a（简化版本，使用 jackknife 估计）
+        # 为简化，这里使用一个保守的默认值
+        # 在实际应用中，可以用留一法估计
+        a = 0.0
+        
+        # 计算调整后的分位数
+        # α1 = Φ(z0 + (z0 + z_α/2) / (1 - a(z0 + z_α/2)))
+        # α2 = Φ(z0 + (z0 + z_1-α/2) / (1 - a(z0 + z_1-α/2)))
+        
+        z_alpha_half = norm.ppf(alpha / 2)
+        z_1_alpha_half = norm.ppf(1 - alpha / 2)
+        
+        # 计算调整后的分位数索引
+        # 简化版本：只应用偏差校正（不应用加速因子）
+        # 这是BCa的简化版，称为"偏差校正"Bootstrap
+        
+        # 计算调整后的alpha
+        adj_alpha_lower = norm.cdf(z0 + z_alpha_half)
+        adj_alpha_upper = norm.cdf(z0 + z_1_alpha_half)
+        
+        # 转换为样本索引
+        lower_idx = int(adj_alpha_lower * len(bootstrap_samples))
+        upper_idx = int(adj_alpha_upper * len(bootstrap_samples))
+        
+        # 确保索引在有效范围内
+        lower_idx = max(0, min(lower_idx, len(bootstrap_samples) - 1))
+        upper_idx = max(0, min(upper_idx, len(bootstrap_samples) - 1))
+        
+        # 排序后取分位数
+        sorted_samples = np.sort(bootstrap_samples)
+        lower = sorted_samples[lower_idx]
+        upper = sorted_samples[upper_idx]
+        
+        # 如果偏差校正后区间有问题，回退到普通分位数
+        if lower >= upper or np.isnan(lower) or np.isnan(upper):
+            lower_idx = int(alpha / 2 * len(bootstrap_samples))
+            upper_idx = int((1 - alpha / 2) * len(bootstrap_samples))
+            lower_idx = max(0, min(lower_idx, len(bootstrap_samples) - 1))
+            upper_idx = max(0, min(upper_idx, len(bootstrap_samples) - 1))
+            lower = sorted_samples[lower_idx]
+            upper = sorted_samples[upper_idx]
+        
+        return lower, upper
     
     def analyze(self,
                 dates: Any,
@@ -403,22 +532,39 @@ class EventStudyAnalyzer:
         # 计算净增量
         net_lift = total_lift - total_cannibalization
         
-        # Bootstrap置信区间
+        # Bootstrap置信区间（使用配对Bootstrap + BCa偏差校正）
         bootstrap_samples = None
         ci_lower, ci_upper = None, None
         
         if self.bootstrap_iterations > 0:
             try:
-                bootstrap_samples = self._bootstrap_net_lift(
+                # 配对Bootstrap返回 (bootstrap_samples, original_estimate)
+                bootstrap_samples, original_estimate = self._bootstrap_net_lift(
                     dates, actual_sales, event_start_idx, event_end_idx,
                     n_iterations=self.bootstrap_iterations
                 )
-                # 95%置信区间：2.5%和97.5%分位数
-                ci_lower = np.percentile(bootstrap_samples, 2.5)
-                ci_upper = np.percentile(bootstrap_samples, 97.5)
+                
+                # 使用BCa方法计算偏差校正置信区间
+                if len(bootstrap_samples) > 0:
+                    ci_lower, ci_upper = self._calculate_bca_ci(
+                        bootstrap_samples, net_lift, confidence_level=0.95
+                    )
+                else:
+                    # Bootstrap样本不足，回退到t分布方法
+                    if self.residual_std:
+                        n_periods = len(event_mask) + len(post_event_mask)
+                        ci_lower = net_lift - 1.96 * self.residual_std * np.sqrt(n_periods)
+                        ci_upper = net_lift + 1.96 * self.residual_std * np.sqrt(n_periods)
+                        
+            except ImportError as e:
+                # scipy可能不可用，回退到普通分位数
+                warnings.warn(f"scipy不可用，使用普通分位数Bootstrap: {str(e)}")
+                if len(bootstrap_samples) > 0:
+                    ci_lower = np.percentile(bootstrap_samples, 2.5)
+                    ci_upper = np.percentile(bootstrap_samples, 97.5)
             except Exception as e:
                 warnings.warn(f"Bootstrap计算失败: {str(e)}")
-                # 回退到简化方法
+                # 回退到基于标准误的方法
                 if self.residual_std:
                     n_periods = len(event_mask) + len(post_event_mask)
                     ci_lower = net_lift - 1.96 * self.residual_std * np.sqrt(n_periods)

@@ -111,7 +111,6 @@ class AnalysisValidator:
                 'total_lift': analysis_result.total_lift,
                 'total_cannibalization': analysis_result.total_cannibalization,
                 'net_lift': analysis_result.net_lift,
-                'natural_growth': analysis_result.natural_growth,
             },
             'validations': [],
             'data': df,
