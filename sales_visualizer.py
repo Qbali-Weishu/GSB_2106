@@ -4,7 +4,8 @@ import matplotlib.pyplot as plt
 import matplotlib.dates as mdates
 from matplotlib.patches import Patch
 from matplotlib.lines import Line2D
-from typing import Optional, Tuple, Dict
+from typing import Optional, Tuple, Dict, Any
+import warnings
 import matplotlib
 matplotlib.rcParams['font.sans-serif'] = ['Arial Unicode MS', 'SimHei', 'DejaVu Sans']
 matplotlib.rcParams['axes.unicode_minus'] = False
@@ -23,6 +24,12 @@ class SalesVisualizer:
         参数:
             figsize: 图表尺寸
         """
+        # 输入校验
+        if not isinstance(figsize, tuple) or len(figsize) != 2:
+            raise ValueError(f"figsize必须是包含两个元素的元组，当前值: {figsize}")
+        if figsize[0] <= 0 or figsize[1] <= 0:
+            raise ValueError(f"figsize的元素必须为正数，当前值: {figsize}")
+            
         self.figsize = figsize
         self.colors = {
             'actual': '#1f77b4',           # 蓝色 - 实际销售额
@@ -33,10 +40,50 @@ class SalesVisualizer:
             'pre_event': '#e7f3ff',        # 浅蓝 - 活动前
             'post_event': '#f8f9fa'        # 浅灰 - 活动后
         }
+    
+    def _calculate_dynamic_offsets(self, 
+                                    y_data: np.ndarray,
+                                    direction: str = 'up') -> Tuple[float, float]:
+        """
+        动态计算标注的偏移量
         
+        参数:
+            y_data: Y轴数据
+            direction: 'up' 表示在数据上方标注，'down' 表示在数据下方标注
+            
+        返回:
+            (箭头位置偏移, 文字位置偏移) - 相对于数据范围的比例
+        """
+        if len(y_data) == 0:
+            return 0.0, 0.0
+        
+        y_min = np.min(y_data)
+        y_max = np.max(y_data)
+        y_range = y_max - y_min
+        
+        # 处理所有值相同的情况
+        if y_range <= 1e-10:
+            y_range = max(abs(y_max) * 0.1, 100.0)
+        
+        # 根据范围大小计算相对偏移
+        # 对于大数值（如销售额），使用相对比例
+        # 对于小数值，使用固定偏移
+        
+        # 计算相对偏移比例（基于数据范围）
+        if direction == 'up':
+            # 上方标注：箭头位置在数据上方5%处，文字位置在数据上方15%处
+            arrow_offset = y_range * 0.03
+            text_offset = y_range * 0.12
+        else:
+            # 下方标注：箭头位置在数据下方5%处，文字位置在数据下方15%处
+            arrow_offset = y_range * 0.03
+            text_offset = y_range * 0.12
+        
+        return arrow_offset, text_offset
+    
     def create_trend_chart(self,
                            df: pd.DataFrame,
-                           analysis_result,
+                           analysis_result: Any,
                            event_start_date: str,
                            event_end_date: str,
                            date_col: str = 'date',
@@ -59,18 +106,40 @@ class SalesVisualizer:
         返回:
             matplotlib Figure对象
         """
+        # 输入校验
+        if not isinstance(df, pd.DataFrame):
+            raise ValueError(f"df必须是DataFrame，当前类型: {type(df)}")
+        
+        required_cols = [date_col, sales_col]
+        for col in required_cols:
+            if col not in df.columns:
+                raise ValueError(f"列 '{col}' 不存在于DataFrame中，可用列: {list(df.columns)}")
+        
+        if analysis_result is None:
+            raise ValueError("analysis_result不能为空")
+        
         # 准备数据
         df = df.copy()
-        df[date_col] = pd.to_datetime(df[date_col])
+        try:
+            df[date_col] = pd.to_datetime(df[date_col])
+        except Exception as e:
+            raise ValueError(f"无法将列 '{date_col}' 转换为日期类型: {str(e)}")
+        
         df = df.sort_values(date_col).reset_index(drop=True)
         
         dates = df[date_col].values
         actual_sales = df[sales_col].values
         predicted_sales = analysis_result.predicted_sales
         
+        if len(dates) != len(predicted_sales):
+            raise ValueError(f"数据长度不匹配：dates({len(dates)}) != predicted_sales({len(predicted_sales)})")
+        
         # 转换日期格式
-        event_start = pd.to_datetime(event_start_date)
-        event_end = pd.to_datetime(event_end_date)
+        try:
+            event_start = pd.to_datetime(event_start_date)
+            event_end = pd.to_datetime(event_end_date)
+        except Exception as e:
+            raise ValueError(f"无法解析活动日期: {str(e)}")
         
         # 找到活动期间的索引
         event_mask = (df[date_col] >= event_start) & (df[date_col] <= event_end)
@@ -108,9 +177,12 @@ class SalesVisualizer:
         
         # 保存图表
         if save_path:
-            plt.savefig(save_path, dpi=150, bbox_inches='tight', 
-                        facecolor='white', edgecolor='none')
-            print(f"图表已保存到: {save_path}")
+            try:
+                plt.savefig(save_path, dpi=150, bbox_inches='tight', 
+                            facecolor='white', edgecolor='none')
+                print(f"图表已保存到: {save_path}")
+            except Exception as e:
+                warnings.warn(f"保存图表失败: {str(e)}")
         
         return fig
     
@@ -159,45 +231,81 @@ class SalesVisualizer:
     
     def _add_annotations(self, ax, analysis_result, dates, actual, predicted,
                          event_start, event_end, event_indices, post_event_indices):
-        """添加文字标注"""
+        """添加文字标注（使用动态偏移量）"""
+        # 获取所有数据的范围用于计算偏移
+        all_y_data = np.concatenate([actual, predicted])
+        
         # 标注活动期间增量
-        if len(event_indices) > 0:
+        if len(event_indices) > 0 and analysis_result.total_lift > 0:
             mid_event_idx = event_indices[len(event_indices) // 2]
             mid_event_date = dates[mid_event_idx]
             
-            max_actual = actual[event_indices].max()
-            max_predicted = predicted[event_indices].max()
+            # 获取活动期间的实际和预测值
+            event_actual = actual[event_indices]
+            event_predicted = predicted[event_indices]
+            
+            # 找到增量区域的最高点（实际与预测的差异最大处）
+            lift_values = event_actual - event_predicted
+            max_lift_idx = np.argmax(lift_values)
+            
+            # 箭头指向最大增量处的实际值
+            arrow_y = event_actual[max_lift_idx]
+            
+            # 动态计算偏移量
+            arrow_offset, text_offset = self._calculate_dynamic_offsets(all_y_data, direction='up')
+            
+            # 文字位置在数据上方
+            text_y = arrow_y + text_offset
             
             # 增量标注
             lift_text = f"促销增量\n¥{analysis_result.total_lift:,.0f}"
             ax.annotate(lift_text,
-                       xy=(mid_event_date, max_actual * 1.02),
-                       xytext=(mid_event_date, max_actual * 1.15),
+                       xy=(mid_event_date, arrow_y),
+                       xytext=(mid_event_date, text_y),
                        ha='center', va='bottom',
                        fontsize=11, fontweight='bold',
                        color=self.colors['lift'],
-                       arrowprops=dict(arrowstyle='->', color=self.colors['lift'], lw=2),
+                       arrowprops=dict(arrowstyle='->', color=self.colors['lift'], lw=2, 
+                                      connectionstyle='arc3,rad=0.1'),
                        bbox=dict(boxstyle='round,pad=0.3', facecolor='white', alpha=0.9,
-                                edgecolor=self.colors['lift']))
+                                edgecolor=self.colors['lift'], lw=1))
         
         # 标注活动后透支
         if len(post_event_indices) > 0 and analysis_result.total_cannibalization > 0:
             mid_post_idx = post_event_indices[len(post_event_indices) // 2]
             mid_post_date = dates[mid_post_idx]
             
-            min_actual = actual[post_event_indices].min()
-            min_predicted = predicted[post_event_indices].min()
+            # 获取活动后的数据
+            post_actual = actual[post_event_indices]
+            post_predicted = predicted[post_event_indices]
             
-            cannibalization_text = f"消费透支\n¥{analysis_result.total_cannibalization:,.0f}"
-            ax.annotate(cannibalization_text,
-                       xy=(mid_post_date, min(min_actual, min_predicted) * 0.98),
-                       xytext=(mid_post_date, min(min_actual, min_predicted) * 0.85),
-                       ha='center', va='top',
-                       fontsize=11, fontweight='bold',
-                       color=self.colors['cannibalization'],
-                       arrowprops=dict(arrowstyle='->', color=self.colors['cannibalization'], lw=2),
-                       bbox=dict(boxstyle='round,pad=0.3', facecolor='white', alpha=0.9,
-                                edgecolor=self.colors['cannibalization']))
+            # 找到透支区域的最低点（预测与实际的差异最大处）
+            cannibalization_values = post_predicted - post_actual
+            
+            # 只有当有显著透支时才标注
+            if np.max(cannibalization_values) > 0:
+                max_cann_idx = np.argmax(cannibalization_values)
+                
+                # 箭头指向最大透支处的实际值
+                arrow_y = post_actual[max_cann_idx]
+                
+                # 动态计算偏移量
+                arrow_offset, text_offset = self._calculate_dynamic_offsets(all_y_data, direction='down')
+                
+                # 文字位置在数据下方
+                text_y = arrow_y - text_offset
+                
+                cannibalization_text = f"消费透支\n¥{analysis_result.total_cannibalization:,.0f}"
+                ax.annotate(cannibalization_text,
+                           xy=(mid_post_date, arrow_y),
+                           xytext=(mid_post_date, text_y),
+                           ha='center', va='top',
+                           fontsize=11, fontweight='bold',
+                           color=self.colors['cannibalization'],
+                           arrowprops=dict(arrowstyle='->', color=self.colors['cannibalization'], lw=2,
+                                          connectionstyle='arc3,rad=-0.1'),
+                           bbox=dict(boxstyle='round,pad=0.3', facecolor='white', alpha=0.9,
+                                    edgecolor=self.colors['cannibalization'], lw=1))
     
     def _style_chart(self, ax, fig, event_start, event_end, analysis_result):
         """设置图表样式"""
@@ -222,7 +330,15 @@ class SalesVisualizer:
         ax.axvline(x=event_end, color='orange', linestyle=':', linewidth=2, alpha=0.7)
         
         # 添加净增量信息框
-        net_lift_text = f"净增量: ¥{analysis_result.net_lift:,.0f}"
+        if analysis_result.confidence_interval:
+            ci_lower, ci_upper = analysis_result.confidence_interval
+            if ci_lower is not None and ci_upper is not None:
+                net_lift_text = f"净增量: ¥{analysis_result.net_lift:,.0f}\n95%CI: (¥{ci_lower:,.0f}, ¥{ci_upper:,.0f})"
+            else:
+                net_lift_text = f"净增量: ¥{analysis_result.net_lift:,.0f}"
+        else:
+            net_lift_text = f"净增量: ¥{analysis_result.net_lift:,.0f}"
+        
         if analysis_result.net_lift > 0:
             net_color = self.colors['lift']
             net_symbol = "✓"
@@ -232,7 +348,7 @@ class SalesVisualizer:
             
         props = dict(boxstyle='round', facecolor='white', alpha=0.9, edgecolor=net_color, lw=2)
         ax.text(0.02, 0.98, f"{net_symbol} {net_lift_text}", 
-               transform=ax.transAxes, fontsize=12, fontweight='bold',
+               transform=ax.transAxes, fontsize=11, fontweight='bold',
                verticalalignment='top', bbox=props, color=net_color)
         
         # 创建自定义图例
@@ -255,7 +371,7 @@ class SalesVisualizer:
         plt.tight_layout()
     
     def create_summary_chart(self,
-                             analysis_result,
+                             analysis_result: Any,
                              save_path: Optional[str] = None) -> plt.Figure:
         """
         创建汇总指标图表（柱状图）
@@ -267,6 +383,9 @@ class SalesVisualizer:
         返回:
             matplotlib Figure对象
         """
+        if analysis_result is None:
+            raise ValueError("analysis_result不能为空")
+        
         fig, axes = plt.subplots(1, 2, figsize=(14, 6))
         
         # 第一个子图：各指标对比
@@ -287,11 +406,15 @@ class SalesVisualizer:
             if height < 0:
                 val_text = f"-¥{abs(height):,.0f}"
             
+            # 根据值的正负确定标签位置
+            y_offset = 10 if height > 0 else -15
+            va = 'bottom' if height > 0 else 'top'
+            
             ax1.annotate(val_text,
                         xy=(bar.get_x() + bar.get_width() / 2, height),
-                        xytext=(0, 10 if height > 0 else -15),
+                        xytext=(0, y_offset),
                         textcoords="offset points",
-                        ha='center', va='bottom' if height > 0 else 'top',
+                        ha='center', va=va,
                         fontsize=11, fontweight='bold')
         
         ax1.axhline(y=0, color='black', linewidth=0.8)
@@ -332,15 +455,18 @@ class SalesVisualizer:
         plt.tight_layout()
         
         if save_path:
-            plt.savefig(save_path, dpi=150, bbox_inches='tight', 
-                        facecolor='white', edgecolor='none')
-            print(f"汇总图表已保存到: {save_path}")
+            try:
+                plt.savefig(save_path, dpi=150, bbox_inches='tight', 
+                            facecolor='white', edgecolor='none')
+                print(f"汇总图表已保存到: {save_path}")
+            except Exception as e:
+                warnings.warn(f"保存图表失败: {str(e)}")
         
         return fig
 
 
 def visualize_analysis(df: pd.DataFrame,
-                       analysis_result,
+                       analysis_result: Any,
                        event_start_date: str,
                        event_end_date: str,
                        save_dir: Optional[str] = None) -> Dict[str, plt.Figure]:
@@ -357,60 +483,86 @@ def visualize_analysis(df: pd.DataFrame,
     返回:
         包含图表的字典
     """
+    # 输入校验
+    if not isinstance(df, pd.DataFrame):
+        raise ValueError(f"df必须是DataFrame，当前类型: {type(df)}")
+    if analysis_result is None:
+        raise ValueError("analysis_result不能为空")
+    
+    # 创建输出目录
+    if save_dir:
+        try:
+            import os
+            os.makedirs(save_dir, exist_ok=True)
+        except Exception as e:
+            warnings.warn(f"创建输出目录失败: {str(e)}")
+    
     visualizer = SalesVisualizer()
     
     figures = {}
     
     # 趋势图
-    trend_path = f"{save_dir}/trend_chart.png" if save_dir else None
-    figures['trend'] = visualizer.create_trend_chart(
-        df, analysis_result, event_start_date, event_end_date,
-        save_path=trend_path
-    )
+    trend_path = None
+    if save_dir:
+        trend_path = f"{save_dir}/trend_chart.png"
+    
+    try:
+        figures['trend'] = visualizer.create_trend_chart(
+            df, analysis_result, event_start_date, event_end_date,
+            save_path=trend_path
+        )
+    except Exception as e:
+        warnings.warn(f"创建趋势图失败: {str(e)}")
+        figures['trend'] = None
     
     # 汇总图
-    summary_path = f"{save_dir}/summary_chart.png" if save_dir else None
-    figures['summary'] = visualizer.create_summary_chart(
-        analysis_result, save_path=summary_path
-    )
+    summary_path = None
+    if save_dir:
+        summary_path = f"{save_dir}/summary_chart.png"
+    
+    try:
+        figures['summary'] = visualizer.create_summary_chart(
+            analysis_result, save_path=summary_path
+        )
+    except Exception as e:
+        warnings.warn(f"创建汇总图失败: {str(e)}")
+        figures['summary'] = None
     
     return figures
 
 
 if __name__ == '__main__':
-    # 示例用法
     from generate_sales_data import SalesDataGenerator
     from event_study_analyzer import analyze_sales_data
     
-    # 生成模拟数据
     generator = SalesDataGenerator(
         base_daily_sales=10000.0,
         start_date='2025-01-01',
-        pre_event_days=14,
+        pre_event_days=21,
         event_days=7,
         post_event_days=14
     )
     
     result = generator.generate(
         lift_multiplier=2.5,
-        cannibalization_rate=0.3
+        cannibalization_rate=0.3,
+        noise_level=0.0
     )
     
     df = result['data']
     true_metrics = result['true_metrics']
     
-    # 执行分析
     analysis_result, analyzer = analyze_sales_data(
         df,
         event_start_date=true_metrics['event_start_date'],
         event_end_date=true_metrics['event_end_date']
     )
     
-    # 可视化
     figures = visualize_analysis(
         df, analysis_result,
         event_start_date=true_metrics['event_start_date'],
-        event_end_date=true_metrics['event_end_date']
+        event_end_date=true_metrics['event_end_date'],
+        save_dir='test_output'
     )
     
-    plt.show()
+    print("\n可视化完成，请查看 test_output/ 目录")

@@ -4,7 +4,6 @@
 
 使用事件分析法评估促销活动的真实增量效果，包括：
 - 促销增量：活动期间实际销售额超出正常预测的部分
-- 自然增长：基于历史趋势的自然增长部分
 - 消费透支：促销后销售额低于正常水平的部分
 - 净增量：促销增量 - 消费透支
 
@@ -125,9 +124,9 @@ def analyze_command(args):
     print(f"\n【分析结果】")
     print(f"  促销增量总额: ¥{analysis_result.total_lift:,.2f}")
     print(f"  消费透支总额: ¥{analysis_result.total_cannibalization:,.2f}")
-    print(f"  自然增长估算: ¥{analysis_result.natural_growth:,.2f}")
     print(f"  净增量效果: ¥{analysis_result.net_lift:,.2f}")
-    print(f"  95%置信区间: (¥{analysis_result.confidence_interval[0]:,.2f}, ¥{analysis_result.confidence_interval[1]:,.2f})")
+    if analysis_result.confidence_interval and analysis_result.confidence_interval[0] is not None:
+        print(f"  95% Bootstrap置信区间: (¥{analysis_result.confidence_interval[0]:,.2f}, ¥{analysis_result.confidence_interval[1]:,.2f})")
     
     # 生成报告
     report = analyzer.generate_report(
